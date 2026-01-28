@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>Tesser Studio</title>
+    <style>
+        body {
+            background: #0d0d0d;
+            color: #00ff41;
+            font-family: monospace;
+            padding: 20px;
+        }
+
+        textarea {
+            width: 100%;
+            height: 300px;
+            background: #1a1a1a;
+            color: #fff;
+            border: 1px solid #00ff41;
+            padding: 10px;
+            font-family: monospace;
+            font-size: 14px;
+        }
+
+        button {
+            background: #00ff41;
+            color: #000;
+            border: none;
+            padding: 10px 20px;
+            font-weight: bold;
+            cursor: pointer;
+            margin-top: 10px;
+        }
+
+        button:hover {
+            background: #fff;
+        }
+
+        #log {
+            margin-top: 10px;
+            color: #ffff00;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>TESSER STUDIO v1.3 (GOLD)</h1>
+    <p>Connected to: Kernel ESP32 (Persistent)</p>
+
+    <textarea id="code">
+; Script Sentinela V 1.0 (Com Labels)
+
+START:
+    MUI_GET 3        ; Le Botao (1000 se apertado)
+    PUSH 500
+    SUB
+    JMP_POS :ATAQUE  ; Se apertado, vai para ATAQUE
+
+    ; Modo Patrulha (Repouso)
+    PUSH 0
+    PUSH 500
+    SMOOTH 1
+    JMP :START       ; Loop infinito
+
+ATAQUE:
+    PUSH 1000
+    PUSH 200
+    SMOOTH 1         ; Movimento rapido!
+    
+    ; Piscar LED de alerta
+    PUSH 1000
+    MUI_SET 0
+    PUSH 100
+    WAIT
+    PUSH 0
+    MUI_SET 0
+    
+    PUSH 500
+    WAIT
+    JMP :START
+    </textarea>
+
+    <button onclick="compileAndUpload()">UPLOAD SCRIPT</button>
+    <div id="log">Ready.</div>
+
+    <script>
+        // O COMPILADOR JS (Roda no navegador)
+        const OPCODES = {
+            'PUSH': 0x01, 'MUI_SET': 0x02, 'WAIT': 0x03, 'JMP': 0x04,
+            'SMOOTH': 0x05,
+            'MUI_GET': 0x06, 'SUB': 0x07, 'JMP_POS': 0x08
+        };
+
+        async function compileAndUpload() {
+            const src = document.getElementById('code').value;
+            const log = document.getElementById('log');
+            const lines = src.split('\n');
+
+            let bytecode = [];
+            let labels = {};      // Mapa: "START" -> ByteAddress
+            let jumps = [];       // Lista de lugares para corrigir depois
+
+            try {
+                // PASSAGEM 1: Gerar Bytecode e Mapear Labels
+                lines.forEach(line => {
+                    // Remove comentários e espaços extras
+                    let clean = line.split(';')[0].trim();
+                    if (!clean) return;
+
+                    // É uma Label? (Ex: "START:")
+                    if (clean.endsWith(':')) {
+                        let labelName = clean.slice(0, -1);
+                        labels[labelName] = bytecode.length; // Guarda o endereço atual onde a proxima instrução será escrita
+                        return;
+                    }
+
+                    let parts = clean.split(/\s+/);
+                    let op = parts[0].toUpperCase();
+
+                    if (OPCODES[op] !== undefined) {
+                        bytecode.push(OPCODES[op]);
+
+                        // Lógica de Argumentos
+                        if (op === 'PUSH') {
+                            if (parts.length > 1) {
+                                let val = parseInt(parts[1]);
+                                bytecode.push((val >> 8) & 0xFF);
+                                bytecode.push(val & 0xFF);
+                            }
+                        }
+                        else if (['MUI_SET', 'MUI_GET', 'SMOOTH'].includes(op)) {
+                            if (parts.length > 1) {
+                                bytecode.push(parseInt(parts[1]) & 0xFF);
+                            }
+                        }
+                        else if (op === 'JMP' || op === 'JMP_POS') {
+                            // Se for JMP, o argumento pode ser Label ou Numero
+                            let arg = parts.length > 1 ? parts[1] : "0";
+                            // Marcamos que aqui precisa de um endereço de 16bit (2 bytes)
+                            // Guardamos a posição onde o Salto deve ser escrito
+                            jumps.push({
+                                addr: bytecode.length,
+                                target: arg,
+                                sourceLine: bytecode.length - 1 // Endereço do Opcode
+                            });
+                            bytecode.push(0x00, 0x00); // Placeholder
+                        }
+                    }
+                });
+
+                // PASSAGEM 2: Resolver os Pulos (Linker)
+                jumps.forEach(jump => {
+                    let offset = 0;
+
+                    // Verifica se o alvo é uma Label (:NOME) ou Nome Direto
+                    let targetName = jump.target.startsWith(':') ? jump.target.slice(1) : jump.target;
+
+                    // Se alvo existe na tabela de labels (usando o nome limpo)
+                    // Nota: O código acima salva "START" sem os dois pontos em labels["START"]
+                    // Mas no JMP :START, o target vem como :START. Corrigido lógica abaixo.
+
+                    // Se o target na lista de jumps for ":START", procuramos "START" nas labels
+                    let lookupName = jump.target.startsWith(':') ? jump.target.slice(1) : jump.target;
+
+                    if (labels[lookupName] !== undefined) {
+                        // Calcula salto relativo: Destino - (Opcode + 3 bytes da instrução)
+                        // A instrução JMP tem 3 bytes (Op + High + Low). O PC aponta para a PRÓXIMA instrução depois de ler.
+                        // Mas na nossa VM, o PC incrementa à medida que lê.
+                        // OP_JMP_REL soma ao PC atual. 
+                        // Quando o PC executa o JMP, ele já leu os 3 bytes?
+                        // Na nossa VM (tvm_core.cpp), o fetch_int16 avança o PC.
+                        // Então quando executa ctx->pc += offset, o PC já está DEPOIS dos argumentos.
+                        // Entao Offset = Destino - (Addr_Opcode + 3) esta correto.
+
+                        let targetAddr = labels[lookupName];
+                        let currentAddr = jump.sourceLine;
+                        offset = targetAddr - (currentAddr + 3);
+                    } else {
+                        // Tenta parsear como numero direto
+                        offset = parseInt(jump.target);
+                        if (isNaN(offset)) offset = 0;
+                    }
+
+                    // Escreve o offset (int16) no lugar dos placeholders
+                    // jump.addr aponta para o primeiro byte do placeholder (High)
+                    bytecode[jump.addr] = (offset >> 8) & 0xFF;
+                    bytecode[jump.addr + 1] = offset & 0xFF;
+                });
+
+                log.innerText = "Compiling... Bytes: " + bytecode.length;
+
+                // Upload...
+                const blob = new Uint8Array(bytecode);
+                await fetch('/api/upload', { method: 'POST', body: blob });
+                log.innerText = "Saved to Flash & Running!";
+
+            } catch (e) {
+                log.innerText = "Error: " + e.message;
+            }
+        }
+    </script>
+</body>
+
+</html>
